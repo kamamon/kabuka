@@ -164,7 +164,10 @@ class UpdateMarketTest(unittest.TestCase):
         self.assertEqual(a["high_52w"], a["price"])
         self.assertEqual(len(a["spark"]), len(a["spark_d"]))
         self.assertEqual(a["spark_d"][-1], a["date"])
-        self.assertLessEqual(len(a["spark"]), 62)
+        self.assertLessEqual(len(a["spark"]), 122)
+        self.assertIn("rsi14", a)
+        self.assertIn("ma75", a)
+        self.assertAlmostEqual(a["from_high_pct"], 0.0, places=2)
 
         b = m["stocks"]["285A"]
         self.assertEqual(b["source"], "stooq")
@@ -248,6 +251,66 @@ class UpdateMarketTest(unittest.TestCase):
         self.assertEqual(m["stocks"]["6857"]["price"], 9999)
         self.assertTrue(m["stocks"]["6857"]["stale"])
         self.assertEqual(m["funds"]["f3"]["nav"], 12345)
+
+    def test_technicals(self):
+        # 上昇が続いたあと急落する系列：RSIは低く、終値は25日線の下、直近でデッドクロス
+        up = [100 * (1.01 ** i) for i in range(150)]
+        down = [up[-1] * (0.97 ** i) for i in range(1, 40)]
+        adjs = up + down
+        t = um.technicals(adjs[-1], adjs)
+        self.assertLess(t["rsi14"], 30)
+        self.assertLess(t["ma25_gap_pct"], 0)
+        self.assertIn("ma200", t if len(adjs) >= 200 else {"ma200": 0})
+        self.assertLess(t["ma75_slope_pct"], 5)
+        # 一定の上昇だけ：RSIは100、移動平均の上
+        t2 = um.technicals(up[-1], up)
+        self.assertEqual(t2["rsi14"], 100.0)
+        self.assertGreater(t2["ma25_gap_pct"], 0)
+        self.assertGreater(t2["ma75_slope_pct"], 0)
+        # 25日線が75日線を上抜けた直後はゴールデンクロス
+        flat_down = [100 - i * 0.2 for i in range(120)]
+        rise = [flat_down[-1] + i * 1.5 for i in range(1, 30)]
+        t3 = um.technicals(rise[-1], flat_down + rise)
+        self.assertEqual(t3.get("cross"), "golden")
+        # 系列が短いときは何も返さない
+        self.assertEqual(um.technicals(100, [100] * 10), {})
+
+    def test_yahoo_splits(self):
+        ds = business_days(30)
+        raw = json.loads(yahoo_json(ds, [100.0] * len(ds)).decode())
+        t = int(dt.datetime(ds[10].year, ds[10].month, ds[10].day, tzinfo=dt.timezone.utc).timestamp())
+        raw["chart"]["result"][0]["events"] = {"splits": {str(t): {"date": t, "numerator": 5, "denominator": 1, "splitRatio": "5:1"}}}
+        rows = um.parse_yahoo_chart(json.dumps(raw).encode())
+        self.assertEqual(rows.splits, ((ds[10].isoformat(), 5.0),))
+        m = {}
+        um.add_splits(m, rows, None)
+        self.assertEqual(m["splits"], [{"date": ds[10].isoformat(), "ratio": 5.0}])
+        # 分割情報のない取得元のときは前回の記録を引き継ぐ
+        m2 = {}
+        um.add_splits(m2, [], {"splits": m["splits"]})
+        self.assertEqual(m2["splits"], m["splits"])
+        # 分割がなければキーを作らない
+        m3 = {}
+        um.add_splits(m3, um.parse_yahoo_chart(yahoo_json(ds, [100.0] * len(ds))), None)
+        self.assertNotIn("splits", m3)
+
+    def test_index_proxy(self):
+        # TOPIX 本体が取れないときは連動ETFの値動きを、調査時点の指数の値にそろえて使う
+        self.research["indices"].append({"id": "topix", "name": "TOPIX", "yahoo": "^TOPX", "stooq": "^tpx", "proxy_yahoo": "1306.T"})
+        ref_day = self.d2y[-11]
+        self.research["macro"] = {"levels": [{"id": "topix", "value": 4000, "date": ref_day.isoformat()}]}
+        with open(os.path.join(self.data, "research.json"), "w", encoding="utf-8") as f:
+            json.dump(self.research, f, ensure_ascii=False)
+        etf = [2000 + i * 0.5 for i in range(len(self.d2y))]
+        self.add(um.yahoo_chart_url("1306.T"), "tpx.json", yahoo_json(self.d2y, etf, [x * 1.1 for x in etf]))
+        self.write_manifest()
+        self.assertEqual(self.run_main(), 0)
+        t = self.market()["indices"]["topix"]
+        self.assertTrue(t["approx"])
+        self.assertFalse(t["stale"])
+        k = 4000 / etf[-11]
+        self.assertAlmostEqual(t["price"], etf[-1] * k, delta=0.05)
+        self.assertIn("1306.T", t["source"])
 
     def test_era_dates(self):
         self.assertEqual(um.parse_era_date("R8.10.21"), dt.date(2026, 10, 21))

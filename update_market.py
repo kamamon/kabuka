@@ -140,6 +140,17 @@ class Fetcher:
 
 
 # ---------------------------------------------------------------- 価格系列（株・ETF・指数・為替）
+class PriceRows(list):
+    """(日付, 終値, 調整後終値) のリスト。splits に株式分割 [(日付, 倍率)] を持つ。"""
+    splits: tuple = ()
+
+
+def with_splits(rows, splits) -> PriceRows:
+    out = PriceRows(rows)
+    out.splits = tuple(sorted((d, float(r)) for d, r in splits if r and r > 0 and abs(r - 1) > 1e-9))
+    return out
+
+
 def yahoo_chart_url(symbol: str, host: str = YAHOO_HOSTS[0], rng: str = "2y") -> str:
     return (f"https://{host}/v8/finance/chart/{urllib.parse.quote(symbol, safe='')}"
             f"?range={rng}&interval=1d&includeAdjustedClose=true&events=div%2Csplits")
@@ -175,7 +186,16 @@ def parse_yahoo_chart(raw: bytes):
     out = sorted((d, c, a) for d, (c, a) in rows.items())
     if len(out) < 2:
         raise FetchError("yahoo: too few rows")
-    return out
+    splits = []
+    for ev in ((res.get("events") or {}).get("splits") or {}).values():
+        try:
+            num_, den = float(ev.get("numerator") or 0), float(ev.get("denominator") or 0)
+            d = (dt.datetime.fromtimestamp(int(ev["date"]), dt.timezone.utc) + dt.timedelta(seconds=off)).date().isoformat()
+            if num_ > 0 and den > 0:
+                splits.append((d, num_ / den))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return with_splits(out, splits)
 
 
 def parse_stooq_csv(raw: bytes):
@@ -206,11 +226,14 @@ def yf_available() -> bool:
 
 def yf_history(symbol: str):
     import yfinance as yf
-    h = yf.Ticker(symbol).history(period="2y", interval="1d", auto_adjust=False, actions=False)
+    h = yf.Ticker(symbol).history(period="2y", interval="1d", auto_adjust=False, actions=True)
     if h is None or len(h) < 2:
         raise FetchError("yfinance: empty")
-    out = []
+    out, splits = [], []
     for idx, row in h.iterrows():
+        sp = row.get("Stock Splits")
+        if sp is not None and sp == sp and sp > 0 and sp != 1:
+            splits.append((idx.date().isoformat(), float(sp)))
         c = row.get("Close")
         if c is None or c != c:
             continue
@@ -221,7 +244,7 @@ def yf_history(symbol: str):
     out.sort()
     if len(out) < 2:
         raise FetchError("yfinance: too few rows")
-    return out
+    return with_splits(out, splits)
 
 
 def yf_analyst(symbol: str) -> dict:
@@ -271,7 +294,60 @@ def fetch_price_series(fetcher: Fetcher, yahoo: str | None, stooq: str | None, u
 
 
 # ---------------------------------------------------------------- 指標計算
-def series_metrics(series, spark_points: int = 60) -> dict:
+def technicals(closes_basis_last: float, adjs: list) -> dict:
+    """売り時の判断に使うテクニカル指標（移動平均・RSI・ゴールデン/デッドクロス）。
+    計算は調整後の系列で行い、移動平均は直近の終値と同じ単位に直して返す。"""
+    out = {}
+    n = len(adjs)
+    if n < 30 or not adjs[-1]:
+        return out
+    factor = closes_basis_last / adjs[-1] if adjs[-1] else 1.0
+
+    def sma(k: int, end: int):
+        if end < k:
+            return None
+        seg = adjs[end - k:end]
+        return sum(seg) / k
+
+    for k in (25, 75, 200):
+        m = sma(k, n)
+        if m:
+            out[f"ma{k}"] = rnd(m * factor, 2)
+            out[f"ma{k}_gap_pct"] = rnd((adjs[-1] / m - 1) * 100)
+    m75_now, m75_prev = sma(75, n), sma(75, n - 20)
+    if m75_now and m75_prev:
+        out["ma75_slope_pct"] = rnd((m75_now / m75_prev - 1) * 100)
+    # RSI(14)（ワイルダー方式）
+    if n >= 30:
+        gains, losses = 0.0, 0.0
+        for i in range(1, 15):
+            d = adjs[i] - adjs[i - 1]
+            gains += max(d, 0)
+            losses += max(-d, 0)
+        ag, al = gains / 14, losses / 14
+        for i in range(15, n):
+            d = adjs[i] - adjs[i - 1]
+            ag = (ag * 13 + max(d, 0)) / 14
+            al = (al * 13 + max(-d, 0)) / 14
+        out["rsi14"] = rnd(100.0 if al == 0 else 100 - 100 / (1 + ag / al), 1)
+    # 直近15営業日以内の25日線と75日線のクロス
+    if n >= 75 + 16:
+        for back in range(0, 15):
+            e = n - back
+            a1, b1 = sma(25, e), sma(75, e)
+            a0, b0 = sma(25, e - 1), sma(75, e - 1)
+            if None in (a1, b1, a0, b0):
+                break
+            if a0 <= b0 and a1 > b1:
+                out["cross"], out["cross_days_ago"] = "golden", back
+                break
+            if a0 >= b0 and a1 < b1:
+                out["cross"], out["cross_days_ago"] = "dead", back
+                break
+    return out
+
+
+def series_metrics(series, spark_points: int = 120) -> dict:
     """series: [(YYYY-MM-DD, 終値, 調整後終値)] 昇順"""
     dates = [dt.date.fromisoformat(r[0]) for r in series]
     closes = [r[1] for r in series]
@@ -346,6 +422,8 @@ def series_metrics(series, spark_points: int = 60) -> dict:
         "low_52w": rnd(min(window), 2),
         "spark": [sig(window[i]) for i in idx],
         "spark_d": [wdates[i] for i in idx],
+        "from_high_pct": rnd((closes[-1] / max(window) - 1) * 100) if max(window) else None,
+        **technicals(closes[-1], adjs),
     }
 
 
@@ -504,6 +582,30 @@ def symbols_for(code: str, item: dict) -> tuple[str, str]:
     return sy.get("yahoo") or f"{code}.T", sy.get("stooq") or f"{code.lower()}.jp"
 
 
+def proxy_series(fetcher: Fetcher, ix: dict, research: dict, use_yf: bool):
+    """指数そのものが取れないとき、連動ETFの値動きを調査時点の指数の値にそろえて代わりに使う（概算）。"""
+    sym = ix["proxy_yahoo"]
+    series, src = fetch_price_series(fetcher, sym, None, use_yf)
+    ref = next((l for l in ((research.get("macro") or {}).get("levels") or []) if l.get("id") == ix["id"]), None)
+    if not ref or not ref.get("value") or not ref.get("date"):
+        raise FetchError("基準になる指数の値が research.json にありません")
+    base = [c for d, c, _ in series if d <= ref["date"]]
+    if not base or not base[-1]:
+        raise FetchError("基準日の価格がありません")
+    k = float(ref["value"]) / base[-1]
+    # 指数は配当を含まない値なので、調整後終値ではなく終値の動きを使う
+    return [(d, c * k, c * k) for d, c, _ in series], f"{src}:{sym}から換算"
+
+
+def add_splits(m: dict, series, prev_entry: dict | None) -> None:
+    """株式分割の記録を残す（Stooq など分割情報がない取得元のときは前回の記録を引き継ぐ）。"""
+    sp = [{"date": d, "ratio": rnd(r, 4)} for d, r in getattr(series, "splits", ())]
+    if not sp and prev_entry and prev_entry.get("splits"):
+        sp = prev_entry["splits"]
+    if sp:
+        m["splits"] = sp
+
+
 def update(research: dict, prev: dict, fetcher: Fetcher, use_yf: bool, with_analyst: bool) -> dict:
     now = dt.datetime.now(JST)
     market = {"updated_at": now.isoformat(timespec="minutes"), "stocks": {}, "etfs": {},
@@ -564,6 +666,16 @@ def update(research: dict, prev: dict, fetcher: Fetcher, use_yf: bool, with_anal
             market["indices"][key] = m
             st["indices_ok"] += 1
         except Exception as e:  # noqa: BLE001
+            if ix.get("proxy_yahoo"):
+                try:
+                    series, src = proxy_series(fetcher, ix, research, use_yf)
+                    m = series_metrics(series)
+                    m.update(source=src, stale=False, approx=True)
+                    market["indices"][key] = m
+                    st["indices_ok"] += 1
+                    continue
+                except Exception as e2:  # noqa: BLE001
+                    e = FetchError(f"{short(e)} / proxy: {short(e2)}")
             if ix.get("fred"):
                 try:
                     pts = parse_fred(fetcher.get(fred_url(ix["fred"], today_jst() - dt.timedelta(days=800))))
@@ -587,6 +699,7 @@ def update(research: dict, prev: dict, fetcher: Fetcher, use_yf: bool, with_anal
             series, src = fetch_price_series(fetcher, ysym, ssym, use_yf)
             m = series_metrics(series)
             m.update(source=src, stale=False)
+            add_splits(m, series, (prev.get("stocks") or {}).get(code))
             st["stocks_ok"] += 1
         except Exception as e:  # noqa: BLE001
             fail("stocks", code, e)
@@ -618,6 +731,7 @@ def update(research: dict, prev: dict, fetcher: Fetcher, use_yf: bool, with_anal
             series, src = fetch_price_series(fetcher, ysym, ssym, use_yf)
             m = series_metrics(series)
             m.update(source=src, stale=False)
+            add_splits(m, series, (prev.get("etfs") or {}).get(code))
             market["etfs"][code] = m
             st["etfs_ok"] += 1
         except Exception as e:  # noqa: BLE001
